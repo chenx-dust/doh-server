@@ -16,11 +16,16 @@ import (
 type Server struct {
 	cfg       *Config
 	upstreams map[string]Upstream // keyed by name or literal address
+	cache     *dnsCache
 }
 
 
 func NewServer(cfg *Config) (*Server, error) {
-	s := &Server{cfg: cfg, upstreams: map[string]Upstream{}}
+	s := &Server{
+		cfg:       cfg,
+		upstreams: map[string]Upstream{},
+		cache:     newDNSCache(cfg.Cache),
+	}
 	for name, addr := range cfg.Upstreams {
 		u, err := NewUpstream(addr, cfg.Timeout)
 		if err != nil {
@@ -73,6 +78,31 @@ func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 	name := strings.ToLower(orig.Name)
 	up, target := s.route(name)
 
+	var key cacheKey
+	cacheable := s.cache != nil && req.Opcode == dns.OpcodeQuery
+	if cacheable {
+		opt := req.IsEdns0()
+		key = cacheKey{
+			upstream: up.String(),
+			name:     target,
+			qtype:    orig.Qtype,
+			qclass:   orig.Qclass,
+			cd:       req.CheckingDisabled,
+			do:       opt != nil && opt.Do(),
+			ecs:      ecsCacheKey(opt),
+		}
+		if resp, ok := s.cache.Get(key); ok {
+			log.Printf("%s %s -> %s via cache (%s): %s, %d answers",
+				dns.TypeToString[orig.Qtype], name, target, up, dns.RcodeToString[resp.Rcode], len(resp.Answer))
+			resp.Id = req.Id
+			if target != name {
+				rewriteBack(resp, target, orig.Name)
+			}
+			resp.Question = req.Question
+			return resp
+		}
+	}
+
 	q := req.Copy()
 	q.Question[0].Name = target
 
@@ -85,6 +115,10 @@ func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 	}
 	log.Printf("%s %s -> %s via %s: %s, %d answers",
 		dns.TypeToString[orig.Qtype], name, target, up, dns.RcodeToString[resp.Rcode], len(resp.Answer))
+
+	if cacheable {
+		s.cache.Set(key, resp)
+	}
 
 	resp.Id = req.Id
 	if target != name {
@@ -160,9 +194,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func minTTL(m *dns.Msg) uint32 {
 	var ttl uint32
 	first := true
-	for _, rr := range append(m.Answer, m.Ns...) {
-		if t := rr.Header().Ttl; first || t < ttl {
-			ttl, first = t, false
+	for _, sec := range [][]dns.RR{m.Answer, m.Ns} {
+		for _, rr := range sec {
+			hdr := rr.Header()
+			if hdr.Rrtype == dns.TypeOPT {
+				continue
+			}
+			if t := hdr.Ttl; first || t < ttl {
+				ttl, first = t, false
+			}
 		}
 	}
 	return ttl

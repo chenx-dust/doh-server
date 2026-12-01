@@ -4,6 +4,12 @@ path: /dns-query
 # tls_key: /etc/doh/key.pem
 timeout: 5s
 
+# In-memory TTL cache (set size: 0 to disable)
+cache:
+  size: 4096
+  min_ttl: 0s
+  max_ttl: 24h
+
 upstreams:
   cloudflare: https://cloudflare-dns.com/dns-query
   google: https://dns.google/dns-query
